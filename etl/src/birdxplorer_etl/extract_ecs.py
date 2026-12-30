@@ -1524,13 +1524,11 @@ _RATING_COLUMNS = [
 
 
 def _create_staging_table(postgresql: Session) -> None:
-    """PKなしのUNLOGGED staging tableを作成する（高速INSERT用）。"""
+    """PKなしの staging table を作成する（SET LOGGED の書き直しを避けるため最初から LOGGED）。"""
     postgresql.execute(text(f"DROP TABLE IF EXISTS {_STAGING_TABLE}"))
     postgresql.execute(text(f"DROP TABLE IF EXISTS {_OLD_TABLE}"))
     # INCLUDING ALL でNOT NULL等の制約をコピーし、PKとインデックスだけ除外
-    postgresql.execute(
-        text(f"CREATE UNLOGGED TABLE {_STAGING_TABLE} " f"(LIKE row_note_ratings INCLUDING ALL EXCLUDING INDEXES)")
-    )
+    postgresql.execute(text(f"CREATE TABLE {_STAGING_TABLE} (LIKE row_note_ratings INCLUDING ALL EXCLUDING INDEXES)"))
     postgresql.commit()
     logging.info("Created staging table for ratings bulk load")
 
@@ -1586,9 +1584,8 @@ def _verify_staging_row_count(postgresql: Session, expected: int) -> int:
 
 
 # live_count は reltuples(プランナ推定値)で、原則として実カウントからわずかにずれうる。
-# ただし本パイプラインでは、staging テーブル作成時に _build_staging_pk が CREATE INDEX を張り、
-# その直後に ANALYZE が実行される。これで作られた統計情報は RENAME を通じて live テーブルに引き継がれ、
-# その後の _swap_ratings_table の `ALTER TABLE ... SET LOGGED` 書き換えでも有意に乱されない。
+# ただし本パイプラインでは、_build_staging_pk の PK 構築（索引ビルド）が staging の reltuples を更新し、
+# その値は RENAME を通じて live テーブルに引き継がれる（その後も autovacuum / autoanalyze が更新する）。
 # 実測（2026-10-06）は swap ログが 218,556,095 行、reltuples が 218,556,096 行で、差は 1 行
 # = 0.0000% となり、統計情報が実際には高精度であることが確認されている。
 # スラックはこの推定値の特性を考慮して非ゼロに保つが、観測された誤差の大きさによってではなく、
@@ -1624,7 +1621,7 @@ def _check_not_going_backwards(postgresql: Session, staging_count: int) -> None:
         or 0
     )
     if live_count <= 0:
-        # reltuples が取れない（table が未分析、または CREATE UNLOGGED → DROP 後の残骸）場合、
+        # reltuples が取れない（table が未分析か空の）場合、
         # 本当に空なのか単に stats が古いのかは区別できない。この場合、後退検出はできず、
         # 他の防衛線（COPY の厳密一致 _verify_staging_row_count、min_rows の 50% ガード）が
         # 動く。フォールバックで本当に古いデータなら、いずれかのガードで落ちる。
@@ -1715,12 +1712,6 @@ def _swap_ratings_table(postgresql: Session, min_rows: int, staging_count: int) 
     # フォールバックで dedup が走ると行数が減るため、dedup 後の最終確認として意味を持つ。
     _check_staging_row_count(staging_count=staging_count, min_rows=min_rows)
     logging.info(f"Staging table row count: {staging_count} (minimum: {min_rows})")
-
-    # UNLOGGED → LOGGED に変換（crash safety確保）
-    logged_start = time.time()
-    postgresql.execute(text(f"ALTER TABLE {_STAGING_TABLE} SET LOGGED"))
-    postgresql.commit()
-    logging.info(f"Staging table SET LOGGED in {time.time() - logged_start:.1f}s")
 
     # アトミックswap: RENAME + PK制約名の正規化を1トランザクションで実行
     postgresql.execute(text(f"DROP TABLE IF EXISTS {_OLD_TABLE}"))

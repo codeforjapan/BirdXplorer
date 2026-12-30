@@ -135,22 +135,21 @@ class TestValidateRatingRow:
 class TestCreateStagingTable:
     """_create_staging_table のユニットテスト"""
 
-    def test_drops_old_tables_and_creates_unlogged(self) -> None:
+    def test_drops_old_tables_and_creates_staging(self) -> None:
         mock_session = MagicMock()
         _create_staging_table(mock_session)
 
-        # DROP IF EXISTS が2回、CREATE UNLOGGED が1回
+        # DROP IF EXISTS が2回、CREATE TABLE が1回
         assert len(mock_session.execute.call_args_list) == 3
         mock_session.commit.assert_called_once()
 
-    def test_creates_unlogged_table_with_constraints(self) -> None:
+    def test_creates_logged_table_with_constraints(self) -> None:
         mock_session = MagicMock()
         _create_staging_table(mock_session)
 
-        # 3番目のexecute呼び出しがCREATE UNLOGGED TABLE
         create_call = mock_session.execute.call_args_list[2]
         sql = str(create_call.args[0].text)
-        assert "UNLOGGED" in sql
+        assert sql.startswith("CREATE TABLE ")
         assert _STAGING_TABLE in sql
         assert "INCLUDING ALL" in sql
         assert "EXCLUDING INDEXES" in sql
@@ -309,7 +308,7 @@ class TestSwapRatingsTable:
 
         sql_calls = [str(c.args[0].text) for c in mock_session.execute.call_args_list]
         assert not any("ADD CONSTRAINT" in s for s in sql_calls), "PK 構築は _build_staging_pk の責務"
-        assert any("SET LOGGED" in s for s in sql_calls)
+        assert not any("SET LOGGED" in s for s in sql_calls), "staging は最初から LOGGED"
         assert any("RENAME TO row_note_ratings_old" in s for s in sql_calls)
         assert any("RENAME TO row_note_ratings" in s for s in sql_calls)
         # カタログから取得したPK名でリネーム
@@ -1843,9 +1842,7 @@ class TestNotGoingBackwards:
         _check_not_going_backwards(session, self.LIVE + 2000)
 
     def test_passes_within_slack(self) -> None:
-        """live は reltuples という推定値で、_swap_ratings_table の SET LOGGED が
-        ヒープを書き換えるぶん実カウントからずれうる。0.05% 未満の下振れでは中止しない。
-        """
+        """live は reltuples という推定値で、実カウントからずれうる。0.05% 未満の下振れでは中止しない。"""
         session = MagicMock()
         session.execute.return_value.scalar.return_value = self.LIVE
         _check_not_going_backwards(session, 999_600)  # 0.04% 下回るが許容範囲内
