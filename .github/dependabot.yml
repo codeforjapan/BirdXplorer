@@ -7,6 +7,8 @@ updates:
   - package-ecosystem: 'github-actions'
     open-pull-requests-limit: 10
     directory: '/'
+    cooldown:
+      default-days: 7
     schedule:
       day: 'monday'
       interval: 'weekly'
@@ -20,6 +22,8 @@ updates:
       - '/common'
       - '/etl'
       - '/migrate'
+    cooldown:
+      default-days: 7
     schedule:
       day: 'monday'
       interval: 'weekly'
