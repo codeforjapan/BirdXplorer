@@ -52,9 +52,13 @@ def _row(note_id: str = "n1", **overrides) -> dict:
 
 
 def _executed(session) -> tuple:
-    """session.execute に渡された statement を SQL 文字列と行データに分解する。"""
-    stmt, rows = session.execute.call_args[0][0], session.execute.call_args[0][1]
-    return str(stmt.compile(dialect=postgresql.dialect())), rows
+    """session.execute に渡された statement を SQL 文字列と INSERT する列に分解する。"""
+    (stmt,) = session.execute.call_args[0]
+    sql = str(stmt.compile(dialect=postgresql.dialect()))
+    insert_cols = [
+        c.strip() for c in re.search(r"INSERT INTO row_note_status \((.*?)\) VALUES", sql).group(1).split(",")
+    ]
+    return sql, insert_cols
 
 
 def _set_and_where(sql: str) -> tuple:
@@ -154,21 +158,21 @@ class TestIntentionallyIgnoredColumn:
     def test_the_scoring_column_is_not_written(self) -> None:
         session = MagicMock()
         _upsert_note_status_batch(session, [_row()])
-        sql, rows = _executed(session)
+        sql, insert_cols = _executed(session)
         set_cols, where_cols = _set_and_where(sql)
         assert SCORING not in set_cols
         assert SCORING not in where_cols
-        assert SCORING not in rows[0]
+        assert SCORING not in insert_cols
 
     def test_other_columns_survive(self) -> None:
         """無視するついでに本物の列まで落としていないこと。"""
         session = MagicMock()
         _upsert_note_status_batch(session, [_row()])
-        sql, rows = _executed(session)
+        sql, insert_cols = _executed(session)
         set_cols, _ = _set_and_where(sql)
         for c in ("current_status", "locked_status", "timestamp_millis_of_current_status"):
             assert c in set_cols
-            assert c in rows[0]
+            assert c in insert_cols
 
     def test_no_warning_for_an_intentionally_ignored_column(self, caplog: pytest.LogCaptureFixture) -> None:
         """意図して捨てている列で毎日警告が出ると、上流の列追加と見分けがつかなくなる。"""
@@ -185,6 +189,31 @@ class TestIntentionallyIgnoredColumn:
         assert "UNKNOWN_TSV_COLUMNS" in caplog.text
         assert "some_new_upstream_column" in caplog.text
         assert SCORING not in caplog.text
+
+
+class TestSingleStatement:
+    """バッチは1文で送る。execute(stmt, rows) に戻すと1行ずつ往復する。"""
+
+    def test_the_batch_is_sent_as_one_multi_row_statement(self) -> None:
+        session = MagicMock()
+        _upsert_note_status_batch(session, [_row("n1"), _row("n2"), _row("n3")])
+        assert session.execute.call_count == 1
+        sql, _ = _executed(session)
+        assert len(re.findall(r"\(%\(note_id_m\d+\)s", sql)) == 3
+
+    def test_a_duplicated_note_id_keeps_the_later_row(self) -> None:
+        """1文の DO UPDATE は同じ行を2度更新できないので、重複はここで1行に畳む。"""
+        session = MagicMock()
+        _upsert_note_status_batch(
+            session,
+            [_row("n1", current_status="A"), _row("n2"), _row("n1", current_status="B")],
+        )
+        (stmt,) = session.execute.call_args[0]
+        params = stmt.compile(dialect=postgresql.dialect()).params
+        note_ids = sorted(v for k, v in params.items() if k.startswith("note_id_m"))
+        assert note_ids == ["n1", "n2"]
+        statuses = {params[f"note_id_m{i}"]: params[f"current_status_m{i}"] for i in range(2)}
+        assert statuses["n1"] == "B"
 
 
 class TestWrittenColumnCoverage:

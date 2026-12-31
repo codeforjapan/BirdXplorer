@@ -181,6 +181,9 @@ def _upsert_note_status_batch(postgresql: Session, rows: list[dict]):
     if not rows:
         return
     rows = _drop_unknown_columns(rows, RowNoteStatusRecord, _warned_unknown_columns)
+    # 1文の ON CONFLICT DO UPDATE は同じ行を2度更新できず、重複があるとバッチごと落ちる。
+    # 行ごとに実行していた頃と同じく後の行を残す。
+    rows = list({r["note_id"]: r for r in rows}.values())
 
     # 書き込む列と比較する列は必ず同じ集合から作る。ズレると、ズレた列の変更が
     # WHERE に引っかからず黙って書かれなくなる（静かなデータ欠損）。
@@ -195,14 +198,15 @@ def _upsert_note_status_batch(postgresql: Session, rows: list[dict]):
     # ★ `!=` ではなく IS DISTINCT FROM を使うこと。SQL の `NULL != 5` は UNKNOWN で
     # WHERE では偽になるため、`!=` にすると NULL から値・値から NULL への変更が
     # 静かに書かれなくなる。このコミットが最悪と定義しているのがまさにその方向。
+    # execute(stmt, rows) は ON CONFLICT 付きだと1行ずつ送られるので、.values() で1文にする。
     table = RowNoteStatusRecord.__table__
-    stmt = insert(RowNoteStatusRecord)
+    stmt = insert(RowNoteStatusRecord).values(rows)
     stmt = stmt.on_conflict_do_update(
         index_elements=["note_id"],
         set_={col: stmt.excluded[col] for col in cols},
         where=or_(*[table.c[col].is_distinct_from(stmt.excluded[col]) for col in cols]),
     )
-    postgresql.execute(stmt, rows)
+    postgresql.execute(stmt)
 
 
 def _detect_status_changes(postgresql: Session, rows: list[dict]) -> list[str]:
