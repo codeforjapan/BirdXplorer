@@ -10,6 +10,11 @@ from birdxplorer_etl.lib.sqlite.init import init_postgresql
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
 
+# Extract の一括 UPDATE は行ロックを数分持つ。待ち続けると Lambda の timeout(30s) でバッチ全体がやり直しになる。
+LOCK_TIMEOUT = "2s"
+# もう1件ロック待ちになっても timeout に届かない残り時間
+RESERVE_MILLIS = 5000
+
 
 def lambda_handler(event, context):
     """
@@ -29,6 +34,7 @@ def lambda_handler(event, context):
     }
     """
     postgresql = init_postgresql()
+    conn = None
     batch_item_failures = []
 
     try:
@@ -100,19 +106,26 @@ def lambda_handler(event, context):
         if notes_without_status:
             logger.warning(f"Status not found in row_note_status table: {notes_without_status}")
 
+        # commit で ORM オブジェクトが expire されるので、ループの前に値を取り出しておく。
+        history_map = {note.note_id: note.current_status_history for note in existing_notes}
+        postgresql.commit()
+
         # Phase 4: 個別UPDATE（note毎にcurrent_status_historyが異なるため）
-        for note_id in found_note_ids:
+        # 1件ずつ commit する。複数行のロックを持ったままだと Extract の一括 UPDATE とデッドロックする。
+        conn = postgresql.get_bind().connect()
+        conn.exec_driver_sql(f"SET lock_timeout = '{LOCK_TIMEOUT}'")
+        conn.commit()
+        for i, note_id in enumerate(found_note_ids):
             if note_id not in status_map:
                 continue
 
             status_row = status_map[note_id]
-            existing_note = existing_notes_map[note_id]
 
             current_status = status_row.current_status
             locked_status = status_row.locked_status
             timestamp_millis = status_row.timestamp_millis_of_current_status
 
-            existing_history_json = existing_note.current_status_history or "[]"
+            existing_history_json = history_map[note_id] or "[]"
             try:
                 existing_history = json.loads(existing_history_json)
             except json.JSONDecodeError:
@@ -136,26 +149,33 @@ def lambda_handler(event, context):
 
             updated_history_json = json.dumps(existing_history)
 
-            postgresql.execute(
-                update(NoteRecord)
-                .where(NoteRecord.note_id == note_id)
-                .values(
-                    current_status=current_status,
-                    locked_status=locked_status,
-                    current_status_history=updated_history_json,
+            try:
+                conn.execute(
+                    update(NoteRecord)
+                    .where(NoteRecord.note_id == note_id)
+                    .values(
+                        current_status=current_status,
+                        locked_status=locked_status,
+                        current_status_history=updated_history_json,
+                    )
                 )
-            )
+                conn.commit()
+            except Exception as e:
+                conn.rollback()
+                logger.error(f"[ERROR] Update failed for note {note_id}: {str(e)}")
+                batch_item_failures.append({"itemIdentifier": valid_messages[note_id]})
+                # 再接続された接続には lock_timeout が無い
+                if getattr(e, "connection_invalidated", False) or _out_of_time(context):
+                    rest = [n for n in found_note_ids[i + 1 :] if n in status_map and status_map[n].current_status]
+                    logger.warning(f"Stopping at note {note_id}; returning {len(rest)} notes for retry")
+                    batch_item_failures.extend({"itemIdentifier": valid_messages[n]} for n in rest)
+                    break
+                continue
 
             logger.info(f"Successfully updated status for note: {note_id}")
 
-        try:
-            postgresql.commit()
-            success_count = len(records) - len(batch_item_failures)
-            logger.info(f"Committed successfully: {success_count}/{len(records)} messages")
-        except Exception as e:
-            logger.error(f"[ERROR] Commit failed: {str(e)}")
-            postgresql.rollback()
-            batch_item_failures = [{"itemIdentifier": r.get("messageId", "unknown")} for r in records]
+        success_count = len(records) - len(batch_item_failures)
+        logger.info(f"Committed successfully: {success_count}/{len(records)} messages")
 
         return {"batchItemFailures": batch_item_failures}
 
@@ -163,7 +183,14 @@ def lambda_handler(event, context):
         logger.error(f"Lambda execution error: {str(e)}")
         raise
     finally:
+        if conn is not None:
+            conn.close()
         postgresql.close()
+
+
+def _out_of_time(context) -> bool:
+    get_remaining = getattr(context, "get_remaining_time_in_millis", None)
+    return get_remaining is not None and get_remaining() < RESERVE_MILLIS
 
 
 # ローカルテスト用の関数
