@@ -193,3 +193,28 @@ class TestStillWritesWhenSomethingChanged:
         _upsert(engine, [BASE_ROW, {**BASE_ROW, "note_id": "n2", "current_status": "NEEDS_MORE_RATINGS"}])
         assert _xmin(engine, "n1") == x1, "変えていない行が書き換わっている"
         assert _xmin(engine, "n2") != x2, "変えた行が書かれていない"
+
+
+class TestOneRoundTripPerBatch:
+    def test_the_batch_reaches_the_server_as_one_statement(self, engine) -> None:
+        """execute(stmt, rows) だと ON CONFLICT 付きでは1行ずつ送られる。"""
+        from sqlalchemy import event
+
+        executed = []
+
+        def _count(conn, cursor, statement, parameters, context, executemany) -> None:
+            if statement.startswith("INSERT INTO row_note_status"):
+                executed.append(executemany)
+
+        event.listen(engine, "before_cursor_execute", _count)
+        try:
+            _upsert(engine, [BASE_ROW, {**BASE_ROW, "note_id": "n2"}])
+        finally:
+            event.remove(engine, "before_cursor_execute", _count)
+        assert executed == [False]
+        assert _value(engine, "current_status", "n2") == BASE_ROW["current_status"]
+
+    def test_a_duplicated_note_id_in_one_batch_does_not_fail(self, engine) -> None:
+        """1文の DO UPDATE は同じ行を2度更新すると CardinalityViolation で落ちる。"""
+        _upsert(engine, [BASE_ROW, {**BASE_ROW, "current_status": "NEEDS_MORE_RATINGS"}])
+        assert _value(engine, "current_status") == "NEEDS_MORE_RATINGS"

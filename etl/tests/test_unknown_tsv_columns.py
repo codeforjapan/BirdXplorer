@@ -21,6 +21,8 @@ sys.modules.setdefault("psycopg2", _mock_psycopg2)
 sys.modules.setdefault("psycopg2.extensions", _mock_psycopg2.extensions)
 sys.modules.setdefault("settings", MagicMock())
 
+from sqlalchemy.dialects import postgresql  # noqa: E402
+
 import birdxplorer_etl.extract_ecs as mod  # noqa: E402
 from birdxplorer_etl.extract_ecs import _upsert_note_status_batch  # noqa: E402
 
@@ -36,6 +38,13 @@ def _row(**overrides) -> dict:
     }
     row.update(overrides)
     return row
+
+
+def _passed_row(session) -> dict:
+    """execute に渡った1文から、1行目として書かれる列と値を取り出す。"""
+    (stmt,) = session.execute.call_args[0]
+    params = stmt.compile(dialect=postgresql.dialect()).params
+    return {k[: -len("_m0")]: v for k, v in params.items() if k.endswith("_m0")}
 
 
 @pytest.fixture(autouse=True)
@@ -57,9 +66,9 @@ class TestUnknownColumnsAreDropped:
         """列が残ったまま execute に渡ると DB 側で落ちる。"""
         session = MagicMock()
         _upsert_note_status_batch(session, [_row(timestamp_millis_above_pcrh_threshold="1758000000000")])
-        passed_rows = session.execute.call_args[0][1]
-        assert "timestamp_millis_above_pcrh_threshold" not in passed_rows[0]
-        assert passed_rows[0]["note_id"] == "n1"
+        passed_row = _passed_row(session)
+        assert "timestamp_millis_above_pcrh_threshold" not in passed_row
+        assert passed_row["note_id"] == "n1"
 
     def test_known_columns_are_still_upserted(self) -> None:
         """未知の列を落とすついでに本物の列まで落としていないこと。
@@ -70,10 +79,10 @@ class TestUnknownColumnsAreDropped:
         """
         session = MagicMock()
         _upsert_note_status_batch(session, [_row(timestamp_millis_above_pcrh_threshold="1")])
-        passed_rows = session.execute.call_args[0][1]
+        passed_row = _passed_row(session)
         set_clause = str(session.execute.call_args[0][0]).split("DO UPDATE SET", 1)[1]
         for col in ("current_status", "locked_status", "timestamp_millis_of_current_status"):
-            assert col in passed_rows[0], f"{col} が行データから消えている"
+            assert col in passed_row, f"{col} が行データから消えている"
             assert col in set_clause, f"{col} が SET 句から消えている"
 
     def test_warns_once_naming_the_ignored_column(self, caplog: pytest.LogCaptureFixture) -> None:
