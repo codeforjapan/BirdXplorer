@@ -22,6 +22,11 @@ def _make_note_record(note_id: str, current_status_history: str = "[]") -> Magic
     return note
 
 
+def _conn(session: MagicMock) -> MagicMock:
+    """UPDATE を流す接続"""
+    return session.get_bind.return_value.connect.return_value
+
+
 class TestBulkNotesLookup:
     """バルククエリでIN句が使われることを検証"""
 
@@ -106,9 +111,8 @@ class TestSkipNotesNotInTable:
         result = lambda_handler(event, {})
 
         assert result["batchItemFailures"] == []
-        # note_2のUPDATEは実行されない（executeはSELECT1回 + UPDATE1回のみ）
-        # SELECT(status bulk) + UPDATE(note_1のみ)
-        assert mock_session.execute.call_count == 2
+        # note_2のUPDATEは実行されない（UPDATEはnote_1のみ）
+        assert _conn(mock_session).execute.call_count == 1
 
 
 class TestSkipNotesWithoutStatus:
@@ -143,8 +147,8 @@ class TestSkipNotesWithoutStatus:
         result = lambda_handler(event, {})
 
         assert result["batchItemFailures"] == []
-        # SELECT(status bulk) + UPDATE(note_1のみ)
-        assert mock_session.execute.call_count == 2
+        # UPDATE(note_1のみ)
+        assert _conn(mock_session).execute.call_count == 1
 
 
 class TestAppendsToStatusHistory:
@@ -173,8 +177,7 @@ class TestAppendsToStatusHistory:
         result = lambda_handler(event, {})
 
         assert result["batchItemFailures"] == []
-        # executeが2回呼ばれたことを確認（SELECT 1回 + UPDATE 1回）
-        assert mock_session.execute.call_count == 2
+        assert _conn(mock_session).execute.call_count == 1
 
 
 class TestInvalidMessagesSkipped:
@@ -254,34 +257,156 @@ class TestDuplicateHistoryEntryNotAdded:
 
         assert result["batchItemFailures"] == []
         # UPDATEは実行されるが、historyは変わらない
-        assert mock_session.execute.call_count == 2
+        assert _conn(mock_session).execute.call_count == 1
 
 
-class TestPartialBatchResponse:
-    """Partial Batch Response対応"""
+def _status_row(note_id: str, current_status: str = "CURRENTLY_RATED_HELPFUL") -> MagicMock:
+    return MagicMock(
+        note_id=note_id,
+        current_status=current_status,
+        locked_status=None,
+        timestamp_millis_of_current_status=1700000000000,
+    )
 
-    @patch("birdxplorer_etl.lib.lambda_handler.note_status_update_lambda.init_postgresql")
-    def test_commit_failure_returns_all_as_failures(self, mock_init_pg):
-        mock_session = MagicMock()
-        mock_init_pg.return_value = mock_session
 
-        note1 = _make_note_record("note_1")
-        mock_session.query.return_value.filter.return_value.all.return_value = [note1]
+def _session(note_ids: list) -> MagicMock:
+    session = MagicMock()
+    session.query.return_value.filter.return_value.all.return_value = [_make_note_record(n) for n in note_ids]
+    session.execute.return_value.all.return_value = [_status_row(n) for n in note_ids]
+    return session
 
-        mock_session.execute.return_value.all.return_value = [
-            MagicMock(
-                note_id="note_1",
-                current_status="CURRENTLY_RATED_HELPFUL",
-                locked_status=None,
-                timestamp_millis_of_current_status=1700000000000,
-            ),
+
+def _run(session: MagicMock, note_ids: list, remaining_millis: int = 30000) -> dict:
+    context = MagicMock()
+    context.get_remaining_time_in_millis.return_value = remaining_millis
+    with patch("birdxplorer_etl.lib.lambda_handler.note_status_update_lambda.init_postgresql", return_value=session):
+        return lambda_handler({"Records": [_make_record(n) for n in note_ids]}, context)
+
+
+def _record_calls(session: MagicMock) -> list:
+    calls = []
+    conn = _conn(session)
+    session.commit.side_effect = lambda: calls.append("session.commit")
+    session.get_bind.return_value.connect.side_effect = lambda: calls.append("connect") or conn
+    conn.exec_driver_sql.side_effect = lambda sql: calls.append(sql)
+    conn.execute.side_effect = lambda *a, **k: calls.append("execute")
+    conn.commit.side_effect = lambda: calls.append("commit")
+    return calls
+
+
+class TestCommitPerNote:
+    """1呼び出しで複数行のロックを持つと、notes を一括 UPDATE する Extract の Helpfuled 再計算とデッドロックする"""
+
+    def test_each_update_is_committed_before_the_next(self):
+        session = _session(["note_1", "note_2", "note_3"])
+        calls = _record_calls(session)
+
+        result = _run(session, ["note_1", "note_2", "note_3"])
+
+        assert result["batchItemFailures"] == []
+        assert calls.count("execute") == 3
+        assert all(calls[i + 1] == "commit" for i, c in enumerate(calls) if c == "execute")
+
+    def test_the_read_transaction_is_closed_before_writing(self):
+        session = _session(["note_1"])
+        calls = _record_calls(session)
+
+        _run(session, ["note_1"])
+
+        assert calls.index("session.commit") < calls.index("connect")
+
+    def test_all_updates_share_one_connection(self):
+        """NullPool では Session の commit ごとに接続し直しになる"""
+        session = _session(["note_1", "note_2", "note_3"])
+
+        _run(session, ["note_1", "note_2", "note_3"])
+
+        assert session.get_bind.return_value.connect.call_count == 1
+        assert _conn(session).close.call_count == 1
+
+    def test_a_failed_update_fails_that_note_alone(self):
+        session = _session(["note_1", "note_2", "note_3"])
+        conn = _conn(session)
+        conn.execute.side_effect = [None, Exception("canceling statement due to lock timeout"), None]
+
+        result = _run(session, ["note_1", "note_2", "note_3"])
+
+        assert result["batchItemFailures"] == [{"itemIdentifier": "msg-note_2"}]
+        assert conn.rollback.call_count == 1
+        assert conn.execute.call_count == 3
+
+    def test_a_failed_commit_fails_that_note_alone(self):
+        session = _session(["note_1", "note_2"])
+        calls = _record_calls(session)
+        conn = _conn(session)
+
+        def _commit():
+            calls.append("commit")
+            if calls.count("execute") == 1:
+                raise Exception("DB connection lost")
+
+        conn.commit.side_effect = _commit
+
+        result = _run(session, ["note_1", "note_2"])
+
+        assert result["batchItemFailures"] == [{"itemIdentifier": "msg-note_1"}]
+
+    def test_history_is_not_reread_after_a_commit(self):
+        """commit で ORM オブジェクトが expire され、history を読むたびに SELECT が走らないこと"""
+        session = _session(["note_1", "note_2"])
+        committed = []
+        session.commit.side_effect = lambda: committed.append(True)
+
+        def _history(self):
+            if committed:
+                raise AssertionError("read after commit")
+            return "[]"
+
+        for note in session.query.return_value.filter.return_value.all.return_value:
+            type(note).current_status_history = property(_history)
+
+        result = _run(session, ["note_1", "note_2"])
+
+        assert result["batchItemFailures"] == []
+        assert _conn(session).execute.call_count == 2
+
+
+class TestLockTimeout:
+    """Extract の一括 UPDATE を待ち続けると Lambda の timeout でバッチ全体がやり直しになる"""
+
+    def test_lock_timeout_is_committed_before_the_first_update(self):
+        session = _session(["note_1"])
+        calls = _record_calls(session)
+
+        _run(session, ["note_1"])
+
+        assert calls[calls.index("connect") + 1 :][:3] == ["SET lock_timeout = '2s'", "commit", "execute"]
+
+    def test_the_rest_are_returned_when_time_is_running_out(self):
+        session = _session(["note_1", "note_2", "note_3", "note_4"])
+        session.execute.return_value.all.return_value = [
+            _status_row("note_1"),
+            _status_row("note_2"),
+            _status_row("note_3", current_status=None),
+            _status_row("note_4"),
         ]
+        conn = _conn(session)
+        conn.execute.side_effect = [None, Exception("canceling statement due to lock timeout")]
 
-        mock_session.commit.side_effect = Exception("DB connection lost")
+        result = _run(session, ["note_1", "note_2", "note_3", "note_4"], remaining_millis=3000)
 
-        event = {"Records": [_make_record("note_1", message_id="msg-1")]}
+        # note_3 は UPDATE しないノートなので返さない
+        assert result["batchItemFailures"] == [{"itemIdentifier": "msg-note_2"}, {"itemIdentifier": "msg-note_4"}]
+        assert conn.execute.call_count == 2
 
-        result = lambda_handler(event, {})
+    def test_the_rest_are_returned_when_the_connection_was_lost(self):
+        session = _session(["note_1", "note_2", "note_3"])
+        conn = _conn(session)
+        err = Exception("server closed the connection unexpectedly")
+        err.connection_invalidated = True
+        conn.execute.side_effect = [None, err]
 
-        assert len(result["batchItemFailures"]) == 1
-        assert result["batchItemFailures"][0]["itemIdentifier"] == "msg-1"
+        result = _run(session, ["note_1", "note_2", "note_3"])
+
+        assert result["batchItemFailures"] == [{"itemIdentifier": "msg-note_2"}, {"itemIdentifier": "msg-note_3"}]
+        assert conn.execute.call_count == 2
