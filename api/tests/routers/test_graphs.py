@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 from typing import List
 from unittest.mock import MagicMock
 
+import pytest
 from fastapi.testclient import TestClient
 
 from birdxplorer_common.models import Note
@@ -554,12 +555,15 @@ def test_top_note_accounts_start_after_end(client: TestClient) -> None:
 
 
 # Language and keywords filter tests
-def test_daily_notes_language_filter(client: TestClient) -> None:
+def test_daily_notes_language_filter(client: TestClient, mock_storage: MagicMock) -> None:
     """Test GET /api/v1/graphs/daily-notes with language filter."""
     start_ts, end_ts = get_timestamp_range(7)
     response = client.get(f"/api/v1/graphs/daily-notes?start_date={start_ts}&end_date={end_ts}&language=ja")
     assert response.status_code == 200
     assert "data" in response.json()
+    kwargs = mock_storage.get_daily_note_counts.call_args.kwargs
+    assert kwargs["language_filter"] == ["ja"]
+    assert kwargs["keywords"] is None
 
 
 def test_daily_notes_multiple_languages(client: TestClient) -> None:
@@ -586,14 +590,49 @@ def test_daily_notes_multiple_keywords(client: TestClient) -> None:
     assert "data" in response.json()
 
 
-def test_daily_notes_language_and_keywords(client: TestClient) -> None:
-    """Test GET /api/v1/graphs/daily-notes with both language and keywords filter."""
+@pytest.mark.parametrize(
+    ("endpoint", "storage_method"),
+    [
+        ("daily-notes", "get_daily_note_counts"),
+        ("daily-posts", "get_daily_post_counts"),
+        ("notes-annual", "get_monthly_note_counts"),
+        ("notes-evaluation", "get_note_evaluation_points"),
+        ("notes-evaluation-status", "get_note_evaluation_points"),
+        ("post-influence", "get_post_influence_points"),
+        ("top-note-accounts", "get_top_note_accounts"),
+    ],
+)
+def test_graph_filters_preserve_all_values(
+    client: TestClient, mock_storage: MagicMock, endpoint: str, storage_method: str
+) -> None:
+    """All values expanded by the query string middleware must reach storage."""
     start_ts, end_ts = get_timestamp_range(7)
     response = client.get(
-        f"/api/v1/graphs/daily-notes?start_date={start_ts}&end_date={end_ts}&language=ja,en&keywords=apple,banana"
+        f"/api/v1/graphs/{endpoint}",
+        params={"start_date": start_ts, "end_date": end_ts, "language": "ja, en", "keywords": "apple, banana"},
     )
     assert response.status_code == 200
-    assert "data" in response.json()
+    kwargs = getattr(mock_storage, storage_method).call_args.kwargs
+    assert kwargs["language_filter"] == ["ja", "en"]
+    assert kwargs["keywords"] == ["apple", "banana"]
+
+
+def test_graph_filters_repeated_parameters(client: TestClient, mock_storage: MagicMock) -> None:
+    """A quoted comma belongs to a single keyword even with repeated parameters."""
+    start_ts, end_ts = get_timestamp_range(7)
+    response = client.get(
+        "/api/v1/graphs/daily-notes",
+        params={
+            "start_date": start_ts,
+            "end_date": end_ts,
+            "language": ["en", "ja"],
+            "keywords": ['"one,two"', "three, ,"],
+        },
+    )
+    assert response.status_code == 200
+    kwargs = mock_storage.get_daily_note_counts.call_args.kwargs
+    assert kwargs["language_filter"] == ["en", "ja"]
+    assert kwargs["keywords"] == ["one,two", "three"]
 
 
 def test_daily_posts_language_filter(client: TestClient) -> None:
