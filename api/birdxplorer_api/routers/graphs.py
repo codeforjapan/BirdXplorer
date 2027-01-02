@@ -4,7 +4,7 @@ Provides time-series aggregations and evaluation metrics for community notes and
 """
 
 from datetime import datetime, timedelta, timezone
-from typing import List, Literal, Optional
+from typing import Annotated, List, Literal, Optional
 
 from fastapi import APIRouter, HTTPException, Query
 
@@ -23,6 +23,13 @@ from birdxplorer_common.storage import Storage
 
 # Type definitions for query parameters
 StatusType = Literal["all", "published", "evaluating", "unpublished", "temporarilyPublished"]
+LanguageFilter = Annotated[Optional[List[str]], Query(description="Comma-separated language codes (e.g., ja,en)")]
+KeywordFilter = Annotated[Optional[List[str]], Query(description="Comma-separated keywords to match in note summaries")]
+
+
+def _normalize_filter(values: Optional[List[str]]) -> Optional[List[str]]:
+    """Trim values already split by QueryStringFlatteningMiddleware and ignore empty entries."""
+    return [value.strip() for value in values or [] if value.strip()] or None
 
 
 def twitter_timestamp_to_iso_date(ts: int) -> str:
@@ -101,8 +108,8 @@ def gen_router(storage: Storage) -> APIRouter:
             ..., description="End of range: epoch ms, taken as the JST (Asia/Tokyo) day containing it"
         ),
         status: StatusType = Query("all", description="Filter by note publication status"),
-        language: Optional[str] = Query(None, description="Comma-separated language codes to filter by (e.g., ja,en)"),
-        keywords: Optional[str] = Query(None, description="Comma-separated keywords for AND search in note summaries"),
+        language: LanguageFilter = None,
+        keywords: KeywordFilter = None,
     ) -> GraphListResponse[DailyNotesCreationDataItem]:
         """Get daily community note creation trends.
 
@@ -137,10 +144,6 @@ def gen_router(storage: Storage) -> APIRouter:
         # Validate timestamp range
         validate_timestamp_range(start_date, end_date, max_days=90)
 
-        # Parse comma-separated filters
-        language_list: Optional[List[str]] = [lang.strip() for lang in language.split(",")] if language else None
-        keywords_list: Optional[List[str]] = [kw.strip() for kw in keywords.split(",")] if keywords else None
-
         # Convert timestamps to ISO date strings
         start_date_str = twitter_timestamp_to_iso_date(start_date)
         end_date_str = twitter_timestamp_to_iso_date(end_date)
@@ -150,8 +153,8 @@ def gen_router(storage: Storage) -> APIRouter:
             start_date=start_date_str,
             end_date=end_date_str,
             status_filter=status,
-            language_filter=language_list,
-            keywords=keywords_list,
+            language_filter=_normalize_filter(language),
+            keywords=_normalize_filter(keywords),
         )
 
         # Fill gaps for continuous time series
@@ -178,8 +181,8 @@ def gen_router(storage: Storage) -> APIRouter:
             ..., description="End of range: epoch ms, taken as the JST (Asia/Tokyo) day containing it"
         ),
         status: StatusType = Query("all", description="Filter by note publication status"),
-        language: Optional[str] = Query(None, description="Comma-separated language codes to filter by (e.g., ja,en)"),
-        keywords: Optional[str] = Query(None, description="Comma-separated keywords for AND search in note summaries"),
+        language: LanguageFilter = None,
+        keywords: KeywordFilter = None,
     ) -> GraphListResponse[DailyPostCountDataItem]:
         """Get daily post volume trends.
 
@@ -215,10 +218,6 @@ def gen_router(storage: Storage) -> APIRouter:
         # Validate timestamp range
         validate_timestamp_range(start_date, end_date, max_days=90)
 
-        # Parse comma-separated filters
-        language_list = [lang.strip() for lang in language.split(",")] if language else None
-        keywords_list = [kw.strip() for kw in keywords.split(",")] if keywords else None
-
         # Convert timestamps to ISO date strings
         start_date_str = twitter_timestamp_to_iso_date(start_date)
         end_date_str = twitter_timestamp_to_iso_date(end_date)
@@ -228,8 +227,8 @@ def gen_router(storage: Storage) -> APIRouter:
             start_date=start_date_str,
             end_date=end_date_str,
             status_filter=status,
-            language_filter=language_list,
-            keywords=keywords_list,
+            language_filter=_normalize_filter(language),
+            keywords=_normalize_filter(keywords),
         )
 
         # Fill gaps for continuous time series
@@ -263,8 +262,8 @@ def gen_router(storage: Storage) -> APIRouter:
             ..., description="End of range: epoch ms, taken as the JST (Asia/Tokyo) day containing it"
         ),
         status: StatusType = Query("all", description="Filter by note publication status"),
-        language: Optional[str] = Query(None, description="Comma-separated language codes to filter by (e.g., ja,en)"),
-        keywords: Optional[str] = Query(None, description="Comma-separated keywords for AND search in note summaries"),
+        language: LanguageFilter = None,
+        keywords: KeywordFilter = None,
     ) -> GraphListResponse[MonthlyNoteDataItem]:
         """Get monthly note publication rates.
 
@@ -303,10 +302,6 @@ def gen_router(storage: Storage) -> APIRouter:
         # Validate timestamp range (max 365 days for ~12 months)
         validate_timestamp_range(start_date, end_date, max_days=365)
 
-        # Parse comma-separated filters
-        language_list = [lang.strip() for lang in language.split(",")] if language else None
-        keywords_list = [kw.strip() for kw in keywords.split(",")] if keywords else None
-
         # Format as YYYY-MM (JST) for storage method
         start_month = ms_to_jst_month(int(start_date))
         end_month = ms_to_jst_month(int(end_date))
@@ -316,8 +311,8 @@ def gen_router(storage: Storage) -> APIRouter:
             start_month=start_month,
             end_month=end_month,
             status_filter=status,
-            language_filter=language_list,
-            keywords=keywords_list,
+            language_filter=_normalize_filter(language),
+            keywords=_normalize_filter(keywords),
         )
 
         # Fill gaps for continuous time series
@@ -357,8 +352,8 @@ def gen_router(storage: Storage) -> APIRouter:
         ),
         status: StatusType = Query("all", description="Filter by note publication status"),
         limit: int = Query(200, ge=1, le=5000, description="Maximum number of results (max 5000)"),
-        language: Optional[str] = Query(None, description="Comma-separated language codes to filter by (e.g., ja,en)"),
-        keywords: Optional[str] = Query(None, description="Comma-separated keywords for AND search in note summaries"),
+        language: LanguageFilter = None,
+        keywords: KeywordFilter = None,
     ) -> GraphListResponse[NoteEvaluationDataItem]:
         """Get individual note evaluation metrics.
 
@@ -402,10 +397,6 @@ def gen_router(storage: Storage) -> APIRouter:
         # Validate timestamp range
         validate_timestamp_range(start_date, end_date, max_days=90)
 
-        # Parse comma-separated filters
-        language_list = [lang.strip() for lang in language.split(",")] if language else None
-        keywords_list = [kw.strip() for kw in keywords.split(",")] if keywords else None
-
         # Convert timestamps to ISO date strings
         start_date_str = twitter_timestamp_to_iso_date(start_date)
         end_date_str = twitter_timestamp_to_iso_date(end_date)
@@ -416,8 +407,8 @@ def gen_router(storage: Storage) -> APIRouter:
             end_date=end_date_str,
             status_filter=status,
             limit=limit,
-            language_filter=language_list,
-            keywords=keywords_list,
+            language_filter=_normalize_filter(language),
+            keywords=_normalize_filter(keywords),
         )
 
         # Convert to Pydantic models
@@ -438,8 +429,8 @@ def gen_router(storage: Storage) -> APIRouter:
         ),
         status: StatusType = Query("all", description="Filter by note publication status"),
         limit: int = Query(200, ge=1, le=5000, description="Maximum number of results (max 5000)"),
-        language: Optional[str] = Query(None, description="Comma-separated language codes to filter by (e.g., ja,en)"),
-        keywords: Optional[str] = Query(None, description="Comma-separated keywords for AND search in note summaries"),
+        language: LanguageFilter = None,
+        keywords: KeywordFilter = None,
     ) -> GraphListResponse[NoteEvaluationDataItem]:
         """Get individual note evaluation metrics ordered by helpful count.
 
@@ -483,10 +474,6 @@ def gen_router(storage: Storage) -> APIRouter:
         # Validate timestamp range
         validate_timestamp_range(start_date, end_date, max_days=90)
 
-        # Parse comma-separated filters
-        language_list = [lang.strip() for lang in language.split(",")] if language else None
-        keywords_list = [kw.strip() for kw in keywords.split(",")] if keywords else None
-
         # Convert timestamps to ISO date strings
         start_date_str = twitter_timestamp_to_iso_date(start_date)
         end_date_str = twitter_timestamp_to_iso_date(end_date)
@@ -498,8 +485,8 @@ def gen_router(storage: Storage) -> APIRouter:
             status_filter=status,
             limit=limit,
             order_by="helpful_count",
-            language_filter=language_list,
-            keywords=keywords_list,
+            language_filter=_normalize_filter(language),
+            keywords=_normalize_filter(keywords),
         )
 
         # Convert to Pydantic models
@@ -520,8 +507,8 @@ def gen_router(storage: Storage) -> APIRouter:
         ),
         status: StatusType = Query("all", description="Filter by note publication status"),
         limit: int = Query(200, ge=1, le=5000, description="Maximum number of results (max 5000)"),
-        language: Optional[str] = Query(None, description="Comma-separated language codes to filter by (e.g., ja,en)"),
-        keywords: Optional[str] = Query(None, description="Comma-separated keywords for AND search in note summaries"),
+        language: LanguageFilter = None,
+        keywords: KeywordFilter = None,
     ) -> GraphListResponse[PostInfluenceDataItem]:
         """Get individual post influence metrics.
 
@@ -565,10 +552,6 @@ def gen_router(storage: Storage) -> APIRouter:
         # Validate timestamp range
         validate_timestamp_range(start_date, end_date, max_days=90)
 
-        # Parse comma-separated filters
-        language_list = [lang.strip() for lang in language.split(",")] if language else None
-        keywords_list = [kw.strip() for kw in keywords.split(",")] if keywords else None
-
         # Convert timestamps to ISO date strings
         start_date_str = twitter_timestamp_to_iso_date(start_date)
         end_date_str = twitter_timestamp_to_iso_date(end_date)
@@ -579,8 +562,8 @@ def gen_router(storage: Storage) -> APIRouter:
             end_date=end_date_str,
             status_filter=status,
             limit=limit,
-            language_filter=language_list,
-            keywords=keywords_list,
+            language_filter=_normalize_filter(language),
+            keywords=_normalize_filter(keywords),
         )
 
         # Convert to Pydantic models
@@ -600,8 +583,8 @@ def gen_router(storage: Storage) -> APIRouter:
             ..., description="End of range: epoch ms, taken as the JST (Asia/Tokyo) day containing it"
         ),
         status: StatusType = Query("all", description="Filter by note publication status"),
-        language: Optional[str] = Query(None, description="Comma-separated language codes to filter by (e.g., ja,en)"),
-        keywords: Optional[str] = Query(None, description="Comma-separated keywords for AND search in note summaries"),
+        language: LanguageFilter = None,
+        keywords: KeywordFilter = None,
     ) -> GraphListResponse[TopNoteAccountDataItem]:
         """Get top accounts by note count with period-over-period comparison.
 
@@ -635,10 +618,6 @@ def gen_router(storage: Storage) -> APIRouter:
         """
         validate_timestamp_range(start_date, end_date, max_days=90)
 
-        # Parse comma-separated filters
-        language_list = [lang.strip() for lang in language.split(",")] if language else None
-        keywords_list = [kw.strip() for kw in keywords.split(",")] if keywords else None
-
         # Current period
         start_date_str = twitter_timestamp_to_iso_date(start_date)
         end_date_str = twitter_timestamp_to_iso_date(end_date)
@@ -659,8 +638,8 @@ def gen_router(storage: Storage) -> APIRouter:
             prev_end_date=prev_end_date_str,
             status_filter=status,
             limit=10,
-            language_filter=language_list,
-            keywords=keywords_list,
+            language_filter=_normalize_filter(language),
+            keywords=_normalize_filter(keywords),
         )
 
         items = [TopNoteAccountDataItem(**item) for item in raw_data]
